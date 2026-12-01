@@ -19,6 +19,9 @@ LOGGER = logging.getLogger(__name__)
 S3_BUCKET = os.environ.get("S3_BUCKET")
 # SNS Topic for errors
 SNS_TOPIC = os.environ.get("SNS_TOPIC")
+GAZETTE_EDITIONS = ("London", "Belfast", "Edinburgh")
+PROCLAMATION_QUERY = '"Banking and Financial Dealings Act 1971"'
+
 # Notices that are conditional on external factors
 UNSATISFIED_CONDITIONAL_NOTICE_IDS = frozenset(
     {"https://www.thegazette.co.uk/id/notice/5175348"}
@@ -51,6 +54,15 @@ def serialize_holidays(
     return serialized
 
 
+def notify_failure(sns, message: str) -> None:
+    if not SNS_TOPIC:
+        return
+    try:
+        sns.publish(TopicArn=SNS_TOPIC, Message=message)
+    except Exception:
+        LOGGER.exception("Failed to publish Gazette refresh failure notification")
+
+
 def process_notice(
     sns, http: urllib3.PoolManager, notice
 ) -> tuple[str, HolidaysByTerritory, HolidaysByTerritory]:
@@ -72,19 +84,9 @@ def process_notice(
             notice_id,
             type(e).__name__,
         )
-        if SNS_TOPIC:
-            try:
-                sns.publish(
-                    TopicArn=SNS_TOPIC,
-                    Message=(
-                        f"Failed to process notice {notice_id}: {type(e).__name__}: {e}"
-                    ),
-                )
-            except Exception:
-                LOGGER.exception(
-                    "Failed to publish processing failure for notice '%s'",
-                    notice_id,
-                )
+        notify_failure(
+            sns, f"Failed to process notice {notice_id}: {type(e).__name__}: {e}"
+        )
         raise
 
     return notice_id, bhs, nbhs
@@ -120,30 +122,17 @@ def _lambda_handler(event, context):
                 )
             )
 
-        LOGGER.info("Fetching proclamations by the monarch")
-        # Fetch proclamations in London Gazette
-        fetch_all_notices(
-            http,
-            "London",
-            '"Banking and Financial Dealings Act 1971"',
-            process_item,
-        )
-        LOGGER.info("Fetching proclamations by the Secretary of State")
-        # Fetch proclamations published in Belfast Gazette
-        fetch_all_notices(
-            http,
-            "Belfast",
-            '"Banking and Financial Dealings Act 1971"',
-            process_item,
-        )
-        LOGGER.info("Fetching proclamations by the monarch in scotland")
-        # Fetch proclamations published in Edinburgh Gazette
-        fetch_all_notices(
-            http,
-            "Edinburgh",
-            '"Banking and Financial Dealings Act 1971"',
-            process_item,
-        )
+        for edition in GAZETTE_EDITIONS:
+            LOGGER.info("Fetching %s Gazette proclamations", edition)
+            try:
+                fetch_all_notices(http, edition, PROCLAMATION_QUERY, process_item)
+            except Exception as error:
+                notify_failure(
+                    sns,
+                    f"{edition} Gazette feed fetch failed before publication: "
+                    f"{type(error).__name__}: {error}",
+                )
+                raise
 
         for submitted_notice_id, job in jobs:
             try:
