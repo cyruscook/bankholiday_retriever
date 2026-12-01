@@ -24,3 +24,14 @@ This project and its dataset powers:
 ```sh
 uvx ruff check && uvx ty check && uv run pytest
 ```
+
+## Gazette feed failures
+
+An HTTP 202 response is not a valid Gazette feed. The retriever only retries it
+once when the server supplies a usable short `Retry-After` value. It stops
+immediately on an explicit access challenge. A feed failure leaves both S3
+outputs unchanged and uses the configured SNS topic, if present.
+
+If this persists, confirm the supported machine-to-machine feed and access
+requirements with The Gazette before changing the deployment. Do not bypass an
+access challenge or treat missing data as an empty set of holidays.

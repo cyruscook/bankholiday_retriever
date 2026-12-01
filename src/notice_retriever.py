@@ -1,10 +1,12 @@
 # requirements: lxml, beautifulsoup4
 
 import logging
+import time
 import urllib.parse
 
 import urllib3
 from bs4 import BeautifulSoup, Tag
+from urllib3.exceptions import InvalidHeader
 from urllib3.util import Retry
 
 USER_AGENT = (
@@ -14,6 +16,8 @@ NOTICE_URL = "https://www.thegazette.co.uk/notice/"
 NOTICE_FEED_URL_START = "https://www.thegazette.co.uk/all-notices/"
 NOTICE_FEED_URL_END = "/notice/data.feed?categorycode-all=all&numberOfLocationSearches=1&location-distance-1=1&sort-by=latest-date&noticetypes=1101"
 PAGE_SIZE = 5
+MAX_ACCEPTED_RETRY_DELAY = 10
+MIN_ACCEPTED_RETRY_DELAY = 3
 
 HTTP_RETRIES = Retry(
     total=10,
@@ -32,24 +36,57 @@ class NoticeRetrievalError(Exception):
     """Raised when a Gazette response cannot be retrieved or parsed."""
 
 
-def fetch_notice(http: urllib3.PoolManager, notice_id: str) -> str:
-    res = http.request(
-        "GET",
-        f"{NOTICE_URL}{notice_id}/data.xml",
-        headers=HTTP_HEADERS,
-        timeout=4.0,
-        retries=HTTP_RETRIES,
-    )
-
-    # Raise an exception if we get a bad status code
-    if res.status != 200:
-        LOGGER.error(
-            "Request for notice '%s' failed (status code %d, response prefix %r)",
-            notice_id,
-            res.status,
-            res.data[:1000],
+def request_gazette(
+    http: urllib3.PoolManager, url: str, resource: str
+) -> urllib3.BaseHTTPResponse:
+    # An empty 202 is not Gazette data. Only retry if the server explicitly
+    # offers a short Retry-After, and never attempt to solve an access challenge.
+    for attempt in range(2):
+        response = http.request(
+            "GET",
+            url,
+            headers=HTTP_HEADERS,
+            timeout=4.0,
+            retries=HTTP_RETRIES if attempt == 0 else False,
+            redirect=attempt == 0,
         )
-        raise NoticeRetrievalError("Request for notice did not succeed")
+        action = (response.headers.get("x-amzn-waf-action") or "").strip().lower()
+        if action in {"challenge", "captcha", "block"}:
+            raise NoticeRetrievalError(
+                f"{resource}: upstream access protection ({action}, HTTP {response.status})"
+            )
+        if response.status == 200:
+            return response
+        if response.status == 202:
+            try:
+                retry_after = HTTP_RETRIES.get_retry_after(response)
+            except (InvalidHeader, ValueError):
+                retry_after = None
+            if (
+                attempt == 0
+                and retry_after is not None
+                and retry_after <= MAX_ACCEPTED_RETRY_DELAY
+            ):
+                delay = max(MIN_ACCEPTED_RETRY_DELAY, retry_after)
+                LOGGER.warning(
+                    "%s: HTTP 202; retrying once after %s seconds", resource, delay
+                )
+                time.sleep(delay)
+                continue
+            raise NoticeRetrievalError(
+                f"{resource}: upstream returned HTTP 202 instead of XML; "
+                "verify authorised feed access if this persists"
+            )
+        raise NoticeRetrievalError(
+            f"{resource}: request returned HTTP {response.status}"
+        )
+    raise AssertionError("unreachable request retry state")
+
+
+def fetch_notice(http: urllib3.PoolManager, notice_id: str) -> str:
+    res = request_gazette(
+        http, f"{NOTICE_URL}{notice_id}/data.xml", f"Gazette notice {notice_id}"
+    )
 
     # Parse the result as XML
     soup = BeautifulSoup(res.data, "xml")
@@ -86,25 +123,9 @@ def fetch_all_notices(http: urllib3.PoolManager, gazette: str, query: str, callb
             f"&editon={gazette}&text={query}&results-page-size={PAGE_SIZE}"
             f"&results-page={page_number}"
         )
-        res = http.request(
-            "GET",
-            feed_url,
-            headers=HTTP_HEADERS,
-            timeout=4.0,
-            retries=HTTP_RETRIES,
+        res = request_gazette(
+            http, feed_url, f"{gazette} Gazette feed page {page_number}"
         )
-
-        # Raise an exception if we get a bad status code
-        if res.status != 200:
-            LOGGER.error(
-                "Request for %s Gazette feed page %d failed "
-                "(status code %d, response prefix %r)",
-                gazette,
-                page_number,
-                res.status,
-                res.data[:1000],
-            )
-            raise NoticeRetrievalError("Request for Gazette feed did not succeed")
 
         # Parse the result as XML
         soup = BeautifulSoup(res.data, "xml")
