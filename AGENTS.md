@@ -16,3 +16,7 @@ The Lambda should have the following environment variables:
 * Formatting: `uvx ruff format`
 * Linting/type checking: `uvx ruff check` and `uvx ty check`
 * Tests: `uv run pytest`
+
+## Documentation
+
+Do not add change history or restate behaviour that is clear from the code or tests. Put change summaries in the PR or commit message. Document only what readers cannot readily infer, such as setup steps, external requirements, or non-obvious constraints.
